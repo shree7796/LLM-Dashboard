@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Admin Dashboard - Query Runner</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { font-family: Arial, sans-serif; background: #f4f6f9; display: flex; height: 100vh; }
+    .sidebar { width: 220px; background: #1e1e2f; color: white; padding: 20px; display: flex; flex-direction: column; }
+    .sidebar h2 { text-align: center; margin-bottom: 20px; color: #00d4ff; }
+    .sidebar a { text-decoration: none; color: #bbb; padding: 12px; margin: 5px 0; display: block; border-radius: 5px; transition: 0.3s; }
+    .sidebar a:hover { background: #00d4ff; color: #000; }
+    .main { flex: 1; display: flex; flex-direction: column; }
+    .navbar { background: #fff; padding: 15px 20px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); font-weight: bold; color: #333; }
+    .content { padding: 20px; overflow-y: auto; }
+    .card { background: #fff; border-radius: 10px; padding: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); margin-bottom: 20px; }
+    textarea, input { width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 8px; font-family: monospace; margin-bottom: 10px; }
+    button { background: #00d4ff; border: none; padding: 10px 20px; border-radius: 8px; cursor: pointer; font-size: 15px; font-weight: bold; }
+    button:hover { background: #009ac7; color: #fff; }
+    table { width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 14px; }
+    th, td { border: 1px solid #ddd; padding: 6px 10px; text-align: left; }
+    th { background: #00d4ff; color: #000; font-weight: bold; }
+    tr:nth-child(even) { background: #f9f9f9; }
+    tr:hover { background: #f1faff; }
+  </style>
+</head>
+<body>
+  <!-- Sidebar -->
+  <div class="sidebar">
+    <h2>Admin Panel</h2>
+    <a href="#">Dashboard</a>
+    <a href="#">Users</a>
+    <a href="#">Transactions</a>
+    <a href="#">Reports</a>
+    <a href="#" style="background:#00d4ff;color:#000;">Query Runner</a>
+    <a href="#">Settings</a>
+  </div>
+
+  <!-- Main -->
+  <div class="main">
+    <div class="navbar">Welcome, Admin</div>
+    <div class="content">
+      <div class="card">
+        <h3>Ask a Question</h3>
+        <form method="post">
+          {% csrf_token %}
+          <input type="text" name="question" placeholder="e.g. Show me yesterday’s revenue by provider" required>
+          <button type="submit">Generate SQL</button>
+        </form>
+
+        {% if error %}
+          <h4>error:</h4>
+          <p>{{ error }}</p>
+        {% endif %}
+
+        {% if query %}
+          <h4>Question:</h4>
+          <p>{{ query }}</p>
+        {% endif %}
+
+        {% if output %}
+          <h4>Query Result:</h4>
+          <table>
+            <thead>
+              <tr>
+                {% for col in output.0.keys %}
+                  <th>{{ col }}</th>
+                {% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in output %}
+                <tr>
+                  {% for value in row.values %}
+                    <td>{{ value }}</td>
+                  {% endfor %}
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        {% endif %}
+
+        {% if viz_spec %}
+          <h4 style="margin-top:16px">Visualization</h4>
+          <div id="viz" style="height:360px; width:100%; background:#fff; border:1px solid #eee; border-radius:8px;"></div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <!-- ECharts -->
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5"></script>
+
+  <!-- Inject backend data (JSON strings!) -->
+  <script id="records-data" type="application/json">{{ output_json|default:"[]"|safe }}</script>
+  <script id="viz-spec" type="application/json">{{ viz_spec|default:"null"|safe }}</script>
+
+  <script>
+    // Parse injected JSON safely
+    const records = JSON.parse(document.getElementById("records-data")?.textContent || "[]");
+    const vizSpec  = JSON.parse(document.getElementById("viz-spec")?.textContent || "null");
+
+    function prettify(field) {
+      if (!field) return "";
+      return String(field).replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase());
+    }
+
+    function aggregate(records, spec) {
+      if (!spec || !records || !records.length) return { labels: [], series: [] };
+
+      const cat = spec.x?.field;
+      const y   = spec.y?.field;
+      const agg = (spec.y?.agg || "sum").toLowerCase();
+      const seriesBy = spec.series_by?.field || null;   // <-- supports {field: "..."} shape
+
+      // No meaningful chart? bail out
+      if (["kpi", "table_only", "none"].includes(spec.chart)) return { labels: [], series: [] };
+
+      // Grouping
+      const key = r => (seriesBy ? `${r[cat]}||${r[seriesBy]}` : `${r[cat]}`);
+      const groups = new Map();
+
+      records.forEach(r => {
+        if (r == null) return;
+        if (!(cat in r)) return;
+        if (!seriesBy && agg !== "count" && !(y in r)) return;
+        const k = key(r);
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(r);
+      });
+
+      // Aggregation
+      const reduceVal = arr => {
+        if (agg === "count") return arr.length;
+        const nums = arr.map(r => Number(r[y] ?? 0));
+        if (agg === "avg") return nums.reduce((s,v)=>s+v,0) / (nums.length || 1);
+        if (agg === "min") return Math.min(...nums);
+        if (agg === "max") return Math.max(...nums);
+        return nums.reduce((s,v)=>s+v,0); // sum
+      };
+
+      const data = {};                 // { seriesName -> Map(label -> value) }
+      const labelsSet = new Set();
+      const seriesSet = new Set();
+
+      for (const [k, arr] of groups.entries()) {
+        const [xVal, sVal] = seriesBy ? k.split("||") : [k, "_"];
+        labelsSet.add(xVal);
+        seriesSet.add(sVal || "_");
+        if (!data[sVal || "_"]) data[sVal || "_"] = new Map();
+        data[sVal || "_"].set(xVal, reduceVal(arr));
+      }
+
+      // Apply top_n and sort (by total across series)
+      let labels = Array.from(labelsSet);
+      const totals = new Map(labels.map(l => {
+        let t = 0;
+        for (const sName of Object.keys(data)) {
+          t += Number(data[sName].get(l) || 0);
+        }
+        return [l, t];
+      }));
+
+      const sortDir = (spec.sort || "desc").toLowerCase();
+      labels.sort((a,b) => sortDir === "asc" ? (totals.get(a)-totals.get(b)) : (totals.get(b)-totals.get(a)));
+
+      const topN = Number(spec.top_n || 0);
+      if (topN > 0) labels = labels.slice(0, topN);
+
+      const seriesNames = seriesBy ? Array.from(seriesSet).filter(s => s !== undefined && s !== null) : ["_"];
+      const series = seriesNames.map(name => ({
+        name: seriesBy ? String(name) : (prettify(y) || "Value"),
+        type: (spec.chart === "line" ? "line" :
+               spec.chart === "scatter" ? "scatter" :
+               spec.chart === "stacked_bar" ? "bar" : "bar"),
+        data: labels.map(l => (data[name] && data[name].has(l)) ? data[name].get(l) : 0),
+        stack: (spec.chart === "stacked_bar") ? "stack" : undefined,
+        smooth: spec.chart === "line"
+      }));
+
+      return { labels, series };
+    }
+
+    function renderECharts(elId, records, spec) {
+      const el = document.getElementById(elId);
+      if (!el || !spec) return;
+      const chart = echarts.init(el);
+
+      if (spec.chart === "kpi") {
+        el.innerHTML = `<div style="font:700 28px/1.2 Arial">Count: ${records.length}</div>
+                        <div style="color:#666;font:12px Arial">${spec.reason || ""}</div>`;
+        return;
+      }
+      if (spec.chart === "table_only" || spec.chart === "none") {
+        el.innerHTML = `<div style="color:#666;font:14px Arial">No meaningful chart. Showing table only.</div>`;
+        return;
+      }
+
+      const { labels, series } = aggregate(records, spec);
+
+      const many = labels.length > 20;
+      const option = {
+        tooltip: { trigger: 'axis' },
+        legend: { data: series.map(s => s.name) },  // <-- FIXED legend label
+        grid: { left: 60, right: 20, top: 40, bottom: many ? 80 : 50 },
+        xAxis: {
+          type: (spec.x?.type === "datetime" ? "time" : "category"),
+          data: labels,
+          name: prettify(spec.x?.field || "X Axis"),
+          nameLocation: "middle",
+          nameGap: 30,
+          axisLabel: {
+            interval: 0,
+            rotate: many ? 45 : 0,
+            formatter: v => (String(v).length > 16 ? String(v).slice(0,16) + "…" : v)
+          }
+        },
+        yAxis: {
+          type: 'value',
+          name: prettify(spec.y?.field || "Y Axis"),
+          nameLocation: "middle",
+          nameGap: 40
+        },
+        series
+      };
+
+      if (spec.chart === "pie") {
+        option.series = [{
+          name: prettify(spec.y?.field || "Value"),
+          type: 'pie',
+          radius: '60%',
+          data: labels.map((l, i) => ({ name: l, value: series[0]?.data?.[i] ?? 0 })),
+          label: { formatter: '{b}: {c}' }
+        }];
+        delete option.xAxis;
+        delete option.yAxis;
+      }
+
+      chart.setOption(option);
+      window.addEventListener('resize', () => chart.resize());
+    }
+
+    if (vizSpec) {
+      renderECharts("viz", records, vizSpec);
+    }
+  </script>
+</body>
+</html>
